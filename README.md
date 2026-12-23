@@ -34,7 +34,8 @@ py -m venv .venv
 After setup, you can also double-click **Run qPCR Analysis.bat** in File
 Explorer to open it. The first time you open the app, a short getting-started
 tutorial appears. You can reopen it any time with the **Getting started**
-button in the main window.
+button in the main window. **Don't show again** is checked by default; uncheck
+it if you want the tutorial to appear on the next launch.
 
 In the window:
 
@@ -50,7 +51,8 @@ In the window:
 5. After the calculation finishes, click **View results** to select a result
    file to open, preview a graph in the app, or open either results folder.
    Use **Export for publication** to create a PowerPoint with a titled slide
-   and explanatory caption for each PNG figure.
+   and explanatory caption for each PNG figure; **Open PowerPoint** opens the
+   exported presentation in your default PowerPoint application.
    When you reopen the program, **View results** is also available if the
    default `output` folder contains a previous completed result set.
 

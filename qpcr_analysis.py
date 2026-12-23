@@ -94,8 +94,12 @@ def tutorial_has_been_seen(flag_path=FIRST_RUN_TUTORIAL_FLAG):
     return Path(flag_path).is_file()
 
 
-def mark_tutorial_as_seen(flag_path=FIRST_RUN_TUTORIAL_FLAG):
+def mark_tutorial_as_seen(flag_path=FIRST_RUN_TUTORIAL_FLAG, seen=True):
     flag_path = Path(flag_path)
+    if not seen:
+        if flag_path.is_file():
+            flag_path.unlink()
+        return
     flag_path.parent.mkdir(parents=True, exist_ok=True)
     flag_path.write_text("seen\n", encoding="utf-8")
 
@@ -961,7 +965,8 @@ def main():
                     "p-values workbook, and graphs in PNG and PDF formats. "
                     "After the calculation finishes, click “View results” to "
                     "open a result file, preview a graph, or open either output "
-                    "folder."
+                    "folder. Export figures for publication to PowerPoint, then "
+                    "use “Open PowerPoint” to view the presentation."
                 ),
             ),
         ]
@@ -1018,20 +1023,36 @@ def main():
             anchor="w",
         ).pack(fill="x", padx=3, pady=(8, 12))
 
+        dont_show_again = tk.BooleanVar(value=True)
+
         def finish_tutorial():
             try:
-                mark_tutorial_as_seen()
+                mark_tutorial_as_seen(seen=dont_show_again.get())
             except OSError as error:
                 messagebox.showwarning(
                     "Tutorial preference not saved",
-                    "The tutorial will be shown again the next time the app "
-                    f"opens because its preference could not be saved:\n{error}",
+                    f"The tutorial display preference could not be saved:\n{error}",
                     parent=dialog,
                 )
             dialog.destroy()
 
+        footer = ctk.CTkFrame(dialog, fg_color="transparent")
+        footer.grid(row=2, column=0, sticky="ew", padx=24, pady=(0, 20))
+        ctk.CTkCheckBox(
+            footer,
+            text="Don't show again",
+            variable=dont_show_again,
+            text_color=text_color,
+            fg_color=accent_color,
+            hover_color=accent_hover,
+            border_color=checkbox_border_color,
+            corner_radius=6,
+            checkbox_width=22,
+            checkbox_height=22,
+            font=("Segoe UI", 12),
+        ).pack(side="left")
         ctk.CTkButton(
-            dialog,
+            footer,
             text="Got it — start using the app",
             command=finish_tutorial,
             height=46,
@@ -1040,7 +1061,7 @@ def main():
             hover_color=accent_hover,
             text_color="#FFFFFF",
             font=("Segoe UI", 13, "bold"),
-        ).grid(row=2, column=0, sticky="e", padx=24, pady=(0, 20))
+        ).pack(side="right")
 
     container = ctk.CTkScrollableFrame(
         root,
@@ -2339,6 +2360,22 @@ def main():
     )
     publication_button.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=12)
     publication_button.grid_remove()
+    open_powerpoint_button = ctk.CTkButton(
+        action_row,
+        text="Open PowerPoint",
+        state="disabled",
+        width=150,
+        height=46,
+        corner_radius=12,
+        fg_color=control_background,
+        hover_color=control_hover,
+        text_color=text_color,
+        font=("Segoe UI", 12, "bold"),
+    )
+    open_powerpoint_button.grid(
+        row=0, column=4, sticky="e", padx=(0, 14), pady=12
+    )
+    open_powerpoint_button.grid_remove()
     ctk.CTkLabel(
         action_row,
         textvariable=status_text,
@@ -2358,6 +2395,9 @@ def main():
                 for path in analysis_output_files(*latest_run["output_paths"])
                 if path.is_file()
             ]
+            presentation_path = latest_run.get("presentation_path")
+            if presentation_path is not None and Path(presentation_path).is_file():
+                result_files.append(Path(presentation_path))
         except (OSError, ValueError, KeyError) as error:
             messagebox.showerror(
                 "Could not load results", str(error), parent=root
@@ -2556,7 +2596,7 @@ def main():
         if not presentation_path:
             return
         try:
-            export_publication_presentation(
+            presentation_path = export_publication_presentation(
                 *latest_run["output_paths"], presentation_path
             )
         except (OSError, ValueError, KeyError) as error:
@@ -2564,12 +2604,33 @@ def main():
                 "Could not export presentation", str(error), parent=root
             )
             return
+        latest_run["presentation_path"] = presentation_path
+        enable_result_actions()
         status_text.set(f"Publication presentation saved to {presentation_path}")
         messagebox.showinfo(
             "Publication export complete",
             f"PowerPoint presentation saved to:\n{presentation_path}",
             parent=root,
         )
+
+    def open_powerpoint():
+        presentation_path = latest_run.get("presentation_path")
+        if presentation_path is None or not Path(presentation_path).is_file():
+            messagebox.showwarning(
+                "PowerPoint file unavailable",
+                "Export the publication presentation before opening it.",
+                parent=root,
+            )
+            return
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(str(presentation_path))
+            else:
+                webbrowser.open(Path(presentation_path).resolve().as_uri())
+        except (OSError, ValueError) as error:
+            messagebox.showerror(
+                "Could not open PowerPoint file", str(error), parent=root
+            )
 
     def enable_result_actions():
         results_button.configure(state="normal", command=show_results)
@@ -2578,6 +2639,15 @@ def main():
             state="normal", command=export_for_publication
         )
         publication_button.grid()
+        presentation_path = latest_run.get("presentation_path")
+        if presentation_path is not None and Path(presentation_path).is_file():
+            open_powerpoint_button.configure(
+                state="normal", command=open_powerpoint
+            )
+            open_powerpoint_button.grid()
+        else:
+            open_powerpoint_button.configure(state="disabled")
+            open_powerpoint_button.grid_remove()
 
     def analysis_finished(run_results=None, error=None):
         run_button.configure(state="normal")
@@ -2597,6 +2667,7 @@ def main():
                 output_copy_directory or latest_run["configured_output_directory"]
             ),
         )
+        latest_run.pop("presentation_path", None)
         enable_result_actions()
         output_path, p_values_path = output_paths
         status_text.set(
@@ -2723,6 +2794,8 @@ def main():
         results_button.grid_remove()
         publication_button.configure(state="disabled")
         publication_button.grid_remove()
+        open_powerpoint_button.configure(state="disabled")
+        open_powerpoint_button.grid_remove()
         status_text.set("Analyzing files and creating both copies… Please wait.")
         latest_run["configured_output_directory"] = destination
 

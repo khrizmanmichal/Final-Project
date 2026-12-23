@@ -50,6 +50,11 @@ class SampleNameTests(unittest.TestCase):
             self.assertTrue(tutorial_has_been_seen(tutorial_flag))
             self.assertEqual(tutorial_flag.read_text(encoding="utf-8"), "seen\n")
 
+            mark_tutorial_as_seen(tutorial_flag, seen=False)
+
+            self.assertFalse(tutorial_has_been_seen(tutorial_flag))
+            self.assertFalse(tutorial_flag.exists())
+
     def test_p_value_significance_uses_conventional_thresholds(self):
         self.assertEqual(p_value_significance(0.00009), "****")
         self.assertEqual(p_value_significance(0.0001), "***")
