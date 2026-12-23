@@ -49,6 +49,10 @@ In the window:
    `output` folder. Canceling the folder picker cancels the run.
 5. After the calculation finishes, click **View results** to select a result
    file to open, preview a graph in the app, or open either results folder.
+   Use **Export for publication** to create a PowerPoint with a titled slide
+   and explanatory caption for each PNG figure.
+   When you reopen the program, **View results** is also available if the
+   default `output` folder contains a previous completed result set.
 
 The results include Excel workbooks with analysis and p-values, plus graphs in
 PNG and PDF formats. The example WellResult file in `input` can be used to try
@@ -104,3 +108,5 @@ copy.
 - `HSP150_qPCR_p_values.xlsx` contains the analysis p-values.
 - PNG and PDF figures show abundance relative to WT and the paired deletion
   comparisons.
+- **Export for publication** optionally creates a PowerPoint presentation with
+  one titled, captioned slide per available PNG figure.

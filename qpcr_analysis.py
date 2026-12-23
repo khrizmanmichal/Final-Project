@@ -13,6 +13,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from pptx import Presentation
+from pptx.dml.color import RGBColor
+from pptx.enum.text import PP_ALIGN
+from pptx.util import Inches, Pt
 from scipy.stats import f_oneway, ttest_rel
 from statsmodels.stats.multicomp import pairwise_tukeyhsd
 
@@ -819,8 +823,12 @@ def main():
     ctk.set_default_color_theme("blue")
     root = ctk.CTk()
     root.title("QuantStudio qPCR Analysis")
-    root.minsize(860, 740)
-    root.geometry("1040x860")
+    screen_width = root.winfo_screenwidth()
+    screen_height = root.winfo_screenheight()
+    window_width = min(1040, max(700, screen_width - 60))
+    window_height = min(860, max(600, screen_height - 100))
+    root.minsize(min(860, window_width), min(740, window_height))
+    root.geometry(f"{window_width}x{window_height}")
     root.rowconfigure(0, weight=1)
 
     app_background = "#F7F5FA"
@@ -859,8 +867,12 @@ def main():
     def show_getting_started():
         dialog = ctk.CTkToplevel(root)
         dialog.title("Getting started with qPCR Analysis")
-        dialog.geometry("700x740")
-        dialog.minsize(620, 620)
+        screen_width = dialog.winfo_screenwidth()
+        screen_height = dialog.winfo_screenheight()
+        dialog_width = min(700, max(520, screen_width - 80))
+        dialog_height = min(740, max(480, screen_height - 120))
+        dialog.geometry(f"{dialog_width}x{dialog_height}")
+        dialog.minsize(min(620, dialog_width), min(620, dialog_height))
         dialog.configure(fg_color=app_background)
         dialog.transient(root)
         dialog.grab_set()
@@ -1030,8 +1042,14 @@ def main():
             font=("Segoe UI", 13, "bold"),
         ).grid(row=2, column=0, sticky="e", padx=24, pady=(0, 20))
 
-    container = ctk.CTkFrame(root, fg_color="transparent")
-    container.pack(fill="both", expand=True, padx=32, pady=26)
+    container = ctk.CTkScrollableFrame(
+        root,
+        fg_color="transparent",
+        corner_radius=0,
+        scrollbar_button_color=scrollbar_color,
+        scrollbar_button_hover_color=scrollbar_hover,
+    )
+    container.pack(fill="both", expand=True, padx=12, pady=8)
     container.columnconfigure(0, weight=1)
     container.rowconfigure(2, weight=1)
 
@@ -2307,6 +2325,20 @@ def main():
     )
     results_button.grid(row=0, column=2, sticky="e", padx=(0, 14), pady=12)
     results_button.grid_remove()
+    publication_button = ctk.CTkButton(
+        action_row,
+        text="Export for publication",
+        state="disabled",
+        width=190,
+        height=46,
+        corner_radius=12,
+        fg_color=accent_color,
+        hover_color=accent_hover,
+        text_color="#FFFFFF",
+        font=("Segoe UI", 12, "bold"),
+    )
+    publication_button.grid(row=0, column=3, sticky="e", padx=(0, 14), pady=12)
+    publication_button.grid_remove()
     ctk.CTkLabel(
         action_row,
         textvariable=status_text,
@@ -2509,9 +2541,49 @@ def main():
             font=("Segoe UI", 11, "bold"),
         ).pack(side="left")
 
+    def export_for_publication():
+        if not latest_run:
+            return
+        initial_directory = Path(latest_run["permanent_directory"])
+        presentation_path = filedialog.asksaveasfilename(
+            parent=root,
+            title="Export figures for publication",
+            initialdir=str(initial_directory),
+            initialfile=f"{TARGET_GENE}_publication_figures.pptx",
+            defaultextension=".pptx",
+            filetypes=[("PowerPoint presentation", "*.pptx")],
+        )
+        if not presentation_path:
+            return
+        try:
+            export_publication_presentation(
+                *latest_run["output_paths"], presentation_path
+            )
+        except (OSError, ValueError, KeyError) as error:
+            messagebox.showerror(
+                "Could not export presentation", str(error), parent=root
+            )
+            return
+        status_text.set(f"Publication presentation saved to {presentation_path}")
+        messagebox.showinfo(
+            "Publication export complete",
+            f"PowerPoint presentation saved to:\n{presentation_path}",
+            parent=root,
+        )
+
+    def enable_result_actions():
+        results_button.configure(state="normal", command=show_results)
+        results_button.grid()
+        publication_button.configure(
+            state="normal", command=export_for_publication
+        )
+        publication_button.grid()
+
     def analysis_finished(run_results=None, error=None):
         run_button.configure(state="normal")
         if error is not None:
+            if latest_run:
+                enable_result_actions()
             status_text.set("Analysis failed. See the error message for details.")
             messagebox.showerror("Analysis failed", str(error), parent=root)
             return
@@ -2525,8 +2597,7 @@ def main():
                 output_copy_directory or latest_run["configured_output_directory"]
             ),
         )
-        results_button.configure(state="normal", command=show_results)
-        results_button.grid()
+        enable_result_actions()
         output_path, p_values_path = output_paths
         status_text.set(
             f"Permanent results saved to {permanent_run_directory}"
@@ -2650,6 +2721,8 @@ def main():
         run_button.configure(state="disabled")
         results_button.configure(state="disabled")
         results_button.grid_remove()
+        publication_button.configure(state="disabled")
+        publication_button.grid_remove()
         status_text.set("Analyzing files and creating both copies… Please wait.")
         latest_run["configured_output_directory"] = destination
 
@@ -2693,6 +2766,15 @@ def main():
         threading.Thread(target=worker, daemon=True).start()
 
     run_button.configure(command=run_analysis)
+    existing_output_paths = existing_analysis_outputs(DEFAULT_OUTPUT_DIR)
+    if existing_output_paths is not None:
+        latest_run.update(
+            output_paths=existing_output_paths,
+            permanent_directory=DEFAULT_OUTPUT_DIR,
+            output_directory=DEFAULT_OUTPUT_DIR,
+        )
+        enable_result_actions()
+        status_text.set(f"Previous results are available in {DEFAULT_OUTPUT_DIR}")
     update_file_list()
     if not tutorial_has_been_seen():
         root.after(250, show_getting_started)
@@ -2954,6 +3036,115 @@ def analysis_output_files(output_workbook, p_values_workbook):
             for extension in ("png", "pdf")
         ),
     ]
+
+
+def existing_analysis_outputs(output_directory):
+    output_directory = Path(output_directory).expanduser()
+    output_paths = (
+        output_directory / f"{TARGET_GENE}_qPCR_analysis.xlsx",
+        output_directory / f"{TARGET_GENE}_qPCR_p_values.xlsx",
+    )
+    return output_paths if all(path.is_file() for path in output_paths) else None
+
+
+def export_publication_presentation(
+    output_workbook, p_values_workbook, presentation_path
+):
+    output_files = [
+        path
+        for path in analysis_output_files(output_workbook, p_values_workbook)
+        if path.suffix.casefold() == ".png"
+    ]
+    if not output_files:
+        raise FileNotFoundError("No analysis PNG figures are available to export.")
+    missing_files = [path for path in output_files if not path.is_file()]
+    if missing_files:
+        raise FileNotFoundError(
+            "Could not export the presentation; missing figure(s): "
+            + ", ".join(str(path) for path in missing_files)
+        )
+
+    figure_descriptions = {
+        f"{TARGET_GENE}_abundance_vs_WT": (
+            f"{TARGET_GENE} mRNA abundance relative to WT",
+            (
+                "Relative abundance was calculated as 2^-ΔΔCq using WT as the "
+                "reference. Bars show mean ± SD; points represent individual "
+                "biological-replicate files. Significance annotations, when "
+                "present, are from paired t-tests on ΔCq values."
+            ),
+        ),
+        f"{TARGET_GENE}_paired_comparisons": (
+            f"{TARGET_GENE} fold change relative to matched baseline",
+            (
+                "Fold change is shown for each deletion condition relative to "
+                "its matched baseline within each biological-replicate file. "
+                "Bars show mean ± SD; points represent individual "
+                "biological-replicate files. Significance annotations, when "
+                "present, are from paired t-tests on ΔCq values."
+            ),
+        ),
+    }
+
+    presentation = Presentation()
+    presentation.slide_width = Inches(13.333)
+    presentation.slide_height = Inches(7.5)
+    presentation.core_properties.title = f"{TARGET_GENE} qPCR publication figures"
+    presentation.core_properties.subject = (
+        "Publication figures generated by QuantStudio qPCR Analysis"
+    )
+    max_image_width = Inches(11.8)
+    max_image_height = Inches(4.75)
+
+    for figure_number, figure_path in enumerate(output_files, start=1):
+        try:
+            figure_title, figure_description = figure_descriptions[figure_path.stem]
+        except KeyError as error:
+            raise ValueError(
+                f"No publication title and description are defined for "
+                f"{figure_path.name}."
+            ) from error
+
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.background.fill.solid()
+        slide.background.fill.fore_color.rgb = RGBColor(255, 255, 255)
+
+        title_box = slide.shapes.add_textbox(
+            Inches(0.65), Inches(0.35), Inches(12.0), Inches(0.7)
+        )
+        title_paragraph = title_box.text_frame.paragraphs[0]
+        title_paragraph.alignment = PP_ALIGN.LEFT
+        title_run = title_paragraph.add_run()
+        title_run.text = f"Figure {figure_number}. {figure_title}"
+        title_run.font.name = "Arial"
+        title_run.font.size = Pt(25)
+        title_run.font.bold = True
+        title_run.font.color.rgb = RGBColor(40, 29, 52)
+
+        picture = slide.shapes.add_picture(str(figure_path), 0, 0)
+        scale = min(
+            max_image_width / picture.width,
+            max_image_height / picture.height,
+        )
+        picture.width = int(picture.width * scale)
+        picture.height = int(picture.height * scale)
+        picture.left = int((presentation.slide_width - picture.width) / 2)
+        picture.top = Inches(1.25) + int((max_image_height - picture.height) / 2)
+
+        caption_box = slide.shapes.add_textbox(
+            Inches(0.65), Inches(6.15), Inches(12.0), Inches(0.9)
+        )
+        caption_box.text_frame.word_wrap = True
+        caption_paragraph = caption_box.text_frame.paragraphs[0]
+        caption_paragraph.alignment = PP_ALIGN.LEFT
+        caption_run = caption_paragraph.add_run()
+        caption_run.text = figure_description
+        caption_run.font.name = "Arial"
+        caption_run.font.size = Pt(13)
+        caption_run.font.color.rgb = RGBColor(72, 64, 78)
+
+    presentation.save(presentation_path)
+    return Path(presentation_path)
 
 
 def copy_analysis_outputs(

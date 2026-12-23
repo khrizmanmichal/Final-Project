@@ -5,6 +5,8 @@ from unittest.mock import patch
 
 import pandas as pd
 from matplotlib.colors import to_hex
+from pptx import Presentation
+from pptx.enum.shapes import MSO_SHAPE_TYPE
 
 from qpcr_analysis import (
     COMPARISON_PAIRS,
@@ -13,6 +15,8 @@ from qpcr_analysis import (
     available_sample_names_for_merge,
     build_sample_group_aliases,
     copy_analysis_outputs,
+    existing_analysis_outputs,
+    export_publication_presentation,
     graph_colors_for_groups,
     mark_tutorial_as_seen,
     paired_annotations_for_pairs,
@@ -218,6 +222,64 @@ class SampleNameTests(unittest.TestCase):
             )
             self.assertTrue(workbook.is_file())
             self.assertTrue(p_values_workbook.is_file())
+
+    def test_existing_results_require_both_workbooks(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_directory = Path(temp_dir)
+            workbook = output_directory / "HSP150_qPCR_analysis.xlsx"
+            p_values_workbook = output_directory / "HSP150_qPCR_p_values.xlsx"
+
+            self.assertIsNone(existing_analysis_outputs(output_directory))
+
+            workbook.touch()
+            self.assertIsNone(existing_analysis_outputs(output_directory))
+
+            p_values_workbook.touch()
+            self.assertEqual(
+                existing_analysis_outputs(output_directory),
+                (workbook, p_values_workbook),
+            )
+
+    def test_publication_export_includes_figures_titles_and_captions(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_directory = Path(temp_dir) / "results"
+            workbook, p_values_workbook = analyze_files(
+                [EXAMPLE_FILE], output_directory
+            )
+            presentation_path = Path(temp_dir) / "publication_figures.pptx"
+
+            exported_path = export_publication_presentation(
+                workbook, p_values_workbook, presentation_path
+            )
+            presentation = Presentation(str(exported_path))
+
+        self.assertEqual(len(presentation.slides), 2)
+        slide_texts = [
+            "\n".join(
+                shape.text
+                for shape in slide.shapes
+                if shape.has_text_frame
+            )
+            for slide in presentation.slides
+        ]
+        self.assertIn(
+            "Figure 1. HSP150 mRNA abundance relative to WT",
+            slide_texts[0],
+        )
+        self.assertIn("2^-ΔΔCq", slide_texts[0])
+        self.assertIn(
+            "Figure 2. HSP150 fold change relative to matched baseline",
+            slide_texts[1],
+        )
+        self.assertTrue(
+            all(
+                any(
+                    shape.shape_type == MSO_SHAPE_TYPE.PICTURE
+                    for shape in slide.shapes
+                )
+                for slide in presentation.slides
+            )
+        )
 
     def test_grouped_excel_aliases_keep_all_paired_comparisons(self):
         source_data = pd.read_csv(EXAMPLE_FILE)
