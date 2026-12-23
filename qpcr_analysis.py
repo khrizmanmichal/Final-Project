@@ -854,6 +854,7 @@ def main():
     sample_group_aliases = {}
     sample_group_undo_history = []
     custom_graph_colors = {}
+    latest_run = {}
 
     def show_getting_started():
         dialog = ctk.CTkToplevel(root)
@@ -945,7 +946,10 @@ def main():
                 "Review your results",
                 (
                     "The saved files include an analysis workbook, a separate "
-                    "p-values workbook, and graphs in PNG and PDF formats."
+                    "p-values workbook, and graphs in PNG and PDF formats. "
+                    "After the calculation finishes, click “View results” to "
+                    "open a result file, preview a graph, or open either output "
+                    "folder."
                 ),
             ),
         ]
@@ -2280,6 +2284,20 @@ def main():
         font=("Segoe UI", 14, "bold"),
     )
     run_button.grid(row=0, column=0, sticky="w", padx=14, pady=12)
+    results_button = ctk.CTkButton(
+        action_row,
+        text="View results",
+        state="disabled",
+        width=150,
+        height=46,
+        corner_radius=12,
+        fg_color=control_background,
+        hover_color=control_hover,
+        text_color=text_color,
+        font=("Segoe UI", 13, "bold"),
+    )
+    results_button.grid(row=0, column=2, sticky="e", padx=(0, 14), pady=12)
+    results_button.grid_remove()
     ctk.CTkLabel(
         action_row,
         textvariable=status_text,
@@ -2290,6 +2308,198 @@ def main():
         anchor="w",
     ).grid(row=0, column=1, sticky="ew", padx=(4, 18), pady=12)
 
+    def show_results():
+        if not latest_run:
+            return
+        try:
+            result_files = [
+                path
+                for path in analysis_output_files(*latest_run["output_paths"])
+                if path.is_file()
+            ]
+        except (OSError, ValueError, KeyError) as error:
+            messagebox.showerror(
+                "Could not load results", str(error), parent=root
+            )
+            return
+        if not result_files:
+            messagebox.showwarning(
+                "No result files found",
+                "The saved results could not be found.",
+                parent=root,
+            )
+            return
+
+        dialog = ctk.CTkToplevel(root)
+        dialog.title("View analysis results")
+        dialog.geometry("660x480")
+        dialog.minsize(540, 380)
+        dialog.configure(fg_color=app_background)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            dialog,
+            text="Files created for this analysis",
+            text_color=text_color,
+            font=("Segoe UI", 18, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 4))
+        ctk.CTkLabel(
+            dialog,
+            text=str(latest_run["permanent_directory"]),
+            text_color=muted_color,
+            font=("Segoe UI", 11),
+            anchor="w",
+            wraplength=600,
+        ).grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 10))
+
+        file_list = tk.Listbox(
+            dialog,
+            selectmode=tk.SINGLE,
+            activestyle="dotbox",
+            background=field_background,
+            foreground=text_color,
+            selectbackground=accent_color,
+            selectforeground="#FFFFFF",
+            highlightthickness=1,
+            highlightbackground=border_color,
+            relief="flat",
+            font=("Segoe UI", 12),
+        )
+        file_list.grid(row=2, column=0, sticky="nsew", padx=20, pady=(0, 12))
+        for result_file in result_files:
+            file_list.insert(tk.END, result_file.name)
+
+        def selected_result():
+            selected = file_list.curselection()
+            return result_files[selected[0]] if selected else None
+
+        def open_folder(directory):
+            try:
+                if hasattr(os, "startfile"):
+                    os.startfile(str(directory))
+                else:
+                    webbrowser.open(Path(directory).resolve().as_uri())
+            except (OSError, ValueError) as error:
+                messagebox.showerror(
+                    "Could not open folder", str(error), parent=dialog
+                )
+
+        def open_selected_result():
+            result_file = selected_result()
+            if result_file is None:
+                return
+            try:
+                if hasattr(os, "startfile"):
+                    os.startfile(str(result_file))
+                else:
+                    webbrowser.open(result_file.resolve().as_uri())
+            except (OSError, ValueError) as error:
+                messagebox.showerror(
+                    "Could not open result file", str(error), parent=dialog
+                )
+
+        def preview_selected_graph():
+            result_file = selected_result()
+            if result_file is None or result_file.suffix.casefold() != ".png":
+                return
+            try:
+                from PIL import Image
+
+                with Image.open(result_file) as source_image:
+                    image = source_image.copy()
+            except OSError as error:
+                messagebox.showerror(
+                    "Could not preview graph", str(error), parent=dialog
+                )
+                return
+
+            scale = min(1, 1000 / image.width, 700 / image.height)
+            image_size = (
+                max(1, round(image.width * scale)),
+                max(1, round(image.height * scale)),
+            )
+            graph_dialog = ctk.CTkToplevel(dialog)
+            graph_dialog.title(result_file.name)
+            graph_dialog.geometry(
+                f"{min(image_size[0] + 36, 1040)}x{min(image_size[1] + 36, 740)}"
+            )
+            graph_dialog.configure(fg_color=app_background)
+            graph_image = ctk.CTkImage(
+                light_image=image,
+                dark_image=image,
+                size=image_size,
+            )
+            ctk.CTkLabel(graph_dialog, image=graph_image, text="").pack(
+                expand=True, padx=18, pady=18
+            )
+
+        def update_result_selection(event):
+            selection = event.widget.curselection()
+            result_file = result_files[selection[0]] if selection else None
+            open_button.configure(
+                state="normal" if result_file is not None else "disabled"
+            )
+            preview_button.configure(
+                state=(
+                    "normal"
+                    if result_file is not None
+                    and result_file.suffix.casefold() == ".png"
+                    else "disabled"
+                )
+            )
+
+        file_list.bind("<<ListboxSelect>>", update_result_selection)
+        actions = ctk.CTkFrame(dialog, fg_color="transparent")
+        actions.grid(row=3, column=0, sticky="ew", padx=20, pady=(0, 16))
+        open_button = ctk.CTkButton(
+            actions,
+            text="Open selected",
+            command=open_selected_result,
+            state="disabled",
+            height=38,
+            fg_color=accent_color,
+            hover_color=accent_hover,
+            text_color="#FFFFFF",
+            font=("Segoe UI", 11, "bold"),
+        )
+        open_button.pack(side="left", padx=(0, 8))
+        preview_button = ctk.CTkButton(
+            actions,
+            text="Preview graph",
+            command=preview_selected_graph,
+            state="disabled",
+            height=38,
+            fg_color=control_background,
+            hover_color=control_hover,
+            text_color=text_color,
+            font=("Segoe UI", 11, "bold"),
+        )
+        preview_button.pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions,
+            text="Open output folder",
+            command=lambda: open_folder(latest_run["output_directory"]),
+            height=38,
+            fg_color=control_background,
+            hover_color=control_hover,
+            text_color=text_color,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            actions,
+            text="Open this run’s folder",
+            command=lambda: open_folder(latest_run["permanent_directory"]),
+            height=38,
+            fg_color=control_background,
+            hover_color=control_hover,
+            text_color=text_color,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(side="left")
+
     def analysis_finished(run_results=None, error=None):
         run_button.configure(state="normal")
         if error is not None:
@@ -2299,6 +2509,15 @@ def main():
         output_paths, permanent_run_directory, output_copy_directory, copy_error = (
             run_results
         )
+        latest_run.update(
+            output_paths=output_paths,
+            permanent_directory=permanent_run_directory,
+            output_directory=(
+                output_copy_directory or latest_run["configured_output_directory"]
+            ),
+        )
+        results_button.configure(state="normal", command=show_results)
+        results_button.grid()
         output_path, p_values_path = output_paths
         status_text.set(
             f"Permanent results saved to {permanent_run_directory}"
@@ -2420,7 +2639,10 @@ def main():
         colors_for_analysis = dict(custom_graph_colors)
         theme_for_analysis = graph_theme.get()
         run_button.configure(state="disabled")
+        results_button.configure(state="disabled")
+        results_button.grid_remove()
         status_text.set("Analyzing files and creating both copies… Please wait.")
+        latest_run["configured_output_directory"] = destination
 
         def worker():
             try:
@@ -2704,6 +2926,27 @@ def create_unique_analysis_directory(destination):
             return run_directory
 
 
+def analysis_output_files(output_workbook, p_values_workbook):
+    output_workbook = Path(output_workbook)
+    p_values_workbook = Path(p_values_workbook)
+    comparisons = pd.read_excel(
+        output_workbook, sheet_name="Pairwise comparisons"
+    )
+    graph_stems = [f"{TARGET_GENE}_abundance_vs_WT"]
+    if not comparisons.empty:
+        graph_stems.append(f"{TARGET_GENE}_paired_comparisons")
+
+    return [
+        output_workbook,
+        p_values_workbook,
+        *(
+            output_workbook.parent / f"{stem}.{extension}"
+            for stem in graph_stems
+            for extension in ("png", "pdf")
+        ),
+    ]
+
+
 def copy_analysis_outputs(
     output_workbook,
     p_values_workbook,
@@ -2714,19 +2957,7 @@ def copy_analysis_outputs(
     output_workbook = Path(output_workbook)
     p_values_workbook = Path(p_values_workbook)
     destination = Path(destination).expanduser()
-    comparisons = pd.read_excel(
-        output_workbook, sheet_name="Pairwise comparisons"
-    )
-    graph_stems = [f"{TARGET_GENE}_abundance_vs_WT"]
-    if not comparisons.empty:
-        graph_stems.append(f"{TARGET_GENE}_paired_comparisons")
-
-    output_files = [output_workbook, p_values_workbook]
-    output_files.extend(
-        output_workbook.parent / f"{stem}.{extension}"
-        for stem in graph_stems
-        for extension in ("png", "pdf")
-    )
+    output_files = analysis_output_files(output_workbook, p_values_workbook)
     missing_files = [path for path in output_files if not path.is_file()]
     if missing_files:
         raise FileNotFoundError(

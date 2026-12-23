@@ -9,6 +9,7 @@ from matplotlib.colors import to_hex
 from qpcr_analysis import (
     COMPARISON_PAIRS,
     analyze_files,
+    analysis_output_files,
     available_sample_names_for_merge,
     build_sample_group_aliases,
     copy_analysis_outputs,
@@ -158,6 +159,15 @@ class SampleNameTests(unittest.TestCase):
                         "HSP150_paired_comparisons.pdf",
                     }
                 )
+            self.assertEqual(
+                {
+                    path.name
+                    for path in analysis_output_files(
+                        workbook, p_values_workbook
+                    )
+                },
+                expected_files,
+            )
             self.assertNotEqual(first_copy, second_copy)
             self.assertEqual(
                 {path.name for path in output_dir.iterdir()}, expected_files

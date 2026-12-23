@@ -47,10 +47,14 @@ In the window:
 4. Choose a folder for a permanent copy. The program creates a new dated
    subfolder there for this run and also saves a copy to the configured
    `output` folder. Canceling the folder picker cancels the run.
+5. After the calculation finishes, click **View results** to select a result
+   file to open, preview a graph in the app, or open either results folder.
 
 The results include Excel workbooks with analysis and p-values, plus graphs in
 PNG and PDF formats. The example WellResult file in `input` can be used to try
-the program.
+the program. After a successful calculation, **View results** lists that run's
+files from its permanent folder and provides shortcuts to the configured
+output folder and the permanent run folder.
 
 If `py` is not available, install Python 3 and use its full executable path
 for the setup and launch commands.
