@@ -1334,8 +1334,16 @@ def main():
 
         dialog = ctk.CTkToplevel(root)
         dialog.title("Merge and rename sample names")
-        dialog.geometry("820x780")
-        dialog.minsize(700, 650)
+        screen_width = dialog.winfo_screenwidth()
+        screen_height = dialog.winfo_screenheight()
+        dialog_width = min(820, screen_width - 40)
+        dialog_height = min(780, max(480, screen_height - 120))
+        dialog_x = max(0, (screen_width - dialog_width) // 2)
+        dialog_y = max(0, (screen_height - dialog_height) // 2)
+        dialog.geometry(
+            f"{dialog_width}x{dialog_height}+{dialog_x}+{dialog_y}"
+        )
+        dialog.minsize(min(700, dialog_width), min(520, dialog_height))
         dialog.configure(fg_color=app_background)
         dialog.transient(root)
         dialog.grab_set()
@@ -1378,6 +1386,7 @@ def main():
         available_rows = ctk.CTkScrollableFrame(
             available_container,
             fg_color="transparent",
+            height=min(180, max(80, dialog_height // 5)),
             corner_radius=8,
             scrollbar_button_color=scrollbar_color,
             scrollbar_button_hover_color=scrollbar_hover,
@@ -1430,7 +1439,7 @@ def main():
         current_rows = ctk.CTkScrollableFrame(
             current_groups_container,
             fg_color="transparent",
-            height=220,
+            height=min(220, max(80, dialog_height // 5)),
             corner_radius=8,
             scrollbar_button_color=scrollbar_color,
             scrollbar_button_hover_color=scrollbar_hover,
