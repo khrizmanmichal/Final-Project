@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 import queue
@@ -21,7 +22,7 @@ from scipy.stats import f_oneway, ttest_rel
 from statsmodels.stats.multicomp import pairwise_tukeyhsd
 
 
-# Edit these settings to match the assay and sample labels.
+# Defaults for the original assay; select genes and calibrator in the app.
 TARGET_GENE = "HSP150"
 REFERENCE_GENE = "ACT1"
 HIGH_CQ_CUTOFF = 30
@@ -88,6 +89,7 @@ GRAPH_THEMES = {
     ),
 }
 DEFAULT_GRAPH_THEME = "Soft"
+_AUTO_BASELINE = object()
 
 
 def tutorial_has_been_seen(flag_path=FIRST_RUN_TUTORIAL_FLAG):
@@ -111,7 +113,7 @@ def read_assay_file(path):
             f"{path.name} has an unsupported file type. Select CSV, XLSX, or XLSM."
         )
     if path.suffix.casefold() == ".csv":
-        raw = pd.read_csv(path, encoding="utf-8-sig")
+        raw = pd.read_csv(path, encoding="utf-8-sig", comment="#")
     else:
         raw = pd.read_excel(path, sheet_name=0)
 
@@ -137,19 +139,43 @@ def read_assay_file(path):
         & data["Cq"].notna()
         & (data["Cq"] < HIGH_CQ_CUTOFF)
     )
-    targets = data["Target"].str.casefold()
-    missing_targets = [
-        gene
-        for gene in (TARGET_GENE, REFERENCE_GENE)
-        if not (detected & targets.eq(gene.casefold())).any()
-    ]
-    if missing_targets:
+    if not detected.any():
         raise ValueError(
             f"{path.name} is not a compatible QuantStudio WellResult file. "
-            f"It must contain detected {TARGET_GENE} and {REFERENCE_GENE} "
-            f"results below the Cq cutoff ({HIGH_CQ_CUTOFF}) in included samples."
+            f"It must contain detected results below the Cq cutoff "
+            f"({HIGH_CQ_CUTOFF}) in included samples."
         )
     return data
+
+
+def detected_targets(data) -> list[str]:
+    detected = data.loc[
+        ~is_excluded_sample(data["Sample"])
+        & data["Cq"].notna()
+        & (data["Cq"] < HIGH_CQ_CUTOFF),
+        "Target",
+    ]
+    return sorted(detected.unique(), key=lambda target: (target.casefold(), target))
+
+
+def available_assay_targets(input_files) -> list[str]:
+    targets_by_file = [
+        {
+            target.casefold(): target
+            for target in detected_targets(read_assay_file(Path(path)))
+        }
+        for path in input_files
+    ]
+    if not targets_by_file:
+        return []
+    shared_target_keys = set.intersection(
+        *(set(targets) for targets in targets_by_file)
+    )
+    first_file_targets = targets_by_file[0]
+    return [
+        first_file_targets[target_key]
+        for target_key in sorted(shared_target_keys)
+    ]
 
 
 def canonical_sample_identity(sample_name):
@@ -368,7 +394,15 @@ def is_excluded_sample(sample_names):
     return sample_names.str.contains(pattern, case=False, regex=True, na=False)
 
 
-def analyze_file(path, biological_replicate, sample_aliases=None):
+def analyze_file(
+    path,
+    biological_replicate,
+    sample_aliases=None,
+    target_genes=None,
+    reference_gene=REFERENCE_GENE,
+    baseline_sample=None,
+    comparison_pairs=None,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[dict[str, object]], dict[str, object]]:
     data = read_assay_file(path)
     named_rows = len(data)
 
@@ -380,10 +414,16 @@ def analyze_file(path, biological_replicate, sample_aliases=None):
             lambda sample: sample_aliases.get(sample, sample)
         )
 
-    target_lookup = {
-        TARGET_GENE.casefold(): TARGET_GENE,
-        REFERENCE_GENE.casefold(): REFERENCE_GENE,
-    }
+    if target_genes is None:
+        target_genes = [TARGET_GENE]
+    if not target_genes:
+        raise ValueError("Select at least one target gene to analyze.")
+    if any(target.casefold() == reference_gene.casefold() for target in target_genes):
+        raise ValueError("The reference gene cannot also be a target gene.")
+    target_lookup = {reference_gene.casefold(): reference_gene}
+    target_lookup.update(
+        {target.casefold(): target for target in target_genes}
+    )
     data["Target"] = data["Target"].str.casefold().map(target_lookup)
     data = data[data["Target"].notna()].copy()
 
@@ -394,7 +434,7 @@ def analyze_file(path, biological_replicate, sample_aliases=None):
     if data.empty:
         raise ValueError(
             f"{path.name} has no detected Cq values below {HIGH_CQ_CUTOFF} "
-            f"for {TARGET_GENE} or {REFERENCE_GENE}."
+            f"for the selected targets or reference gene."
         )
 
     technical = (
@@ -404,56 +444,91 @@ def analyze_file(path, biological_replicate, sample_aliases=None):
     technical.insert(0, "Biological Replicate", biological_replicate)
     technical.insert(1, "File", path.name)
 
-    wide = technical.pivot(index="Sample", columns="Target", values="mean_Cq")
-    for gene in (TARGET_GENE, REFERENCE_GENE):
-        if gene not in wide.columns:
-            raise ValueError(f"{path.name} has no detected values for {gene}.")
-    wide = wide.dropna(subset=[TARGET_GENE, REFERENCE_GENE]).copy()
-    if wide.empty:
+    available_targets = set(technical["Target"])
+    missing_genes = [
+        gene
+        for gene in [*target_genes, reference_gene]
+        if gene not in available_targets
+    ]
+    if missing_genes:
         raise ValueError(
-            f"{path.name} has no samples with both {TARGET_GENE} and {REFERENCE_GENE}."
+            f"{path.name} has no detected values for "
+            + ", ".join(missing_genes)
+            + "."
         )
 
-    replicate = wide.reset_index()
-    replicate["dCT"] = replicate[TARGET_GENE] - replicate[REFERENCE_GENE]
-    replicate.insert(1, "Biological Replicate", biological_replicate)
-    replicate.insert(2, "File", path.name)
-
-    wt = replicate.loc[replicate["Sample"] == "WT", "dCT"]
-    if not wt.empty:
-        replicate["ddCT (vs WT)"] = replicate["dCT"] - wt.iloc[0]
-        replicate["Fold Change (vs WT)"] = 2 ** (-replicate["ddCT (vs WT)"])
-    else:
-        replicate["ddCT (vs WT)"] = np.nan
-        replicate["Fold Change (vs WT)"] = np.nan
-
+    reference_values = technical.loc[
+        technical["Target"] == reference_gene, ["Sample", "mean_Cq"]
+    ].rename(columns={"mean_Cq": "Reference Cq"})
+    replicate_tables = []
     pair_rows = []
     missing_pairs = []
-    for baseline, condition in COMPARISON_PAIRS.items():
-        baseline_rows = replicate.loc[replicate["Sample"] == baseline]
-        condition_rows = replicate.loc[replicate["Sample"] == condition]
-        if baseline_rows.empty and condition_rows.empty:
-            continue
-        if baseline_rows.empty or condition_rows.empty:
-            missing_pairs.append(f"{baseline} / {condition}")
-            continue
+    for target_gene in target_genes:
+        target_values = technical.loc[
+            technical["Target"] == target_gene, ["Sample", "mean_Cq"]
+        ].rename(columns={"mean_Cq": "Target Cq"})
+        replicate = target_values.merge(reference_values, on="Sample", how="inner")
+        if replicate.empty:
+            raise ValueError(
+                f"{path.name} has no samples with both {target_gene} and "
+                f"{reference_gene}."
+            )
+        replicate.insert(0, "Target", target_gene)
+        replicate["dCT"] = replicate["Target Cq"] - replicate["Reference Cq"]
+        replicate["2^-dCT"] = 2 ** (-replicate["dCT"])
+        replicate.insert(1, "Biological Replicate", biological_replicate)
+        replicate.insert(2, "File", path.name)
 
-        baseline_dct = baseline_rows["dCT"].iloc[0]
-        condition_dct = condition_rows["dCT"].iloc[0]
-        ddct = condition_dct - baseline_dct
-        pair_rows.append(
-            {
-                "Comparison": f"{baseline} vs {condition}",
-                "Baseline": baseline,
-                "Condition": condition,
-                "Biological Replicate": biological_replicate,
-                "File": path.name,
-                "Baseline dCT": baseline_dct,
-                "Condition dCT": condition_dct,
-                "ddCT": ddct,
-                "Fold Change": 2 ** (-ddct),
-            }
-        )
+        baseline_rows = replicate.loc[
+            replicate["Sample"] == baseline_sample, "dCT"
+        ]
+        if not baseline_rows.empty:
+            baseline_dct = baseline_rows.iloc[0]
+            replicate["ddCT (vs baseline)"] = replicate["dCT"] - baseline_dct
+            replicate["Fold Change (vs baseline)"] = 2 ** (
+                -replicate["ddCT (vs baseline)"]
+            )
+        else:
+            replicate["ddCT (vs baseline)"] = np.nan
+            replicate["Fold Change (vs baseline)"] = np.nan
+        if baseline_sample == "WT":
+            replicate["ddCT (vs WT)"] = replicate["ddCT (vs baseline)"]
+            replicate["Fold Change (vs WT)"] = replicate[
+                "Fold Change (vs baseline)"
+            ]
+        else:
+            replicate["ddCT (vs WT)"] = np.nan
+            replicate["Fold Change (vs WT)"] = np.nan
+
+        for baseline, condition in (comparison_pairs or {}).items():
+            baseline_rows = replicate.loc[replicate["Sample"] == baseline]
+            condition_rows = replicate.loc[replicate["Sample"] == condition]
+            if baseline_rows.empty and condition_rows.empty:
+                continue
+            if baseline_rows.empty or condition_rows.empty:
+                missing_pairs.append(f"{baseline} / {condition}")
+                continue
+
+            baseline_dct = baseline_rows["dCT"].iloc[0]
+            condition_dct = condition_rows["dCT"].iloc[0]
+            ddct = condition_dct - baseline_dct
+            pair_rows.append(
+                {
+                    "Target": target_gene,
+                    "Comparison": f"{baseline} vs {condition}",
+                    "Baseline": baseline,
+                    "Condition": condition,
+                    "Biological Replicate": biological_replicate,
+                    "File": path.name,
+                    "Baseline dCT": baseline_dct,
+                    "Condition dCT": condition_dct,
+                    "ddCT": ddct,
+                    "Fold Change": 2 ** (-ddct),
+                }
+            )
+        replicate_tables.append(replicate)
+
+    replicates = pd.concat(replicate_tables, ignore_index=True)
 
     qc = {
         "File": path.name,
@@ -462,16 +537,19 @@ def analyze_file(path, biological_replicate, sample_aliases=None):
         "Excluded control wells": excluded_rows,
         "High Cq wells excluded": high_cq_rows,
         "Detected target/reference wells": len(data),
-        "Samples with both genes": len(replicate),
+        "Samples with both target and reference": len(replicates),
         "Missing comparison pairs": "; ".join(missing_pairs),
         "Status": "Warning" if missing_pairs else "OK",
     }
-    return technical, replicate, pair_rows, qc
+    return technical, replicates, pair_rows, qc
 
 
-def paired_tests(pair_results):
+def paired_tests(pair_results, comparison_pairs=None):
+    comparison_pairs = (
+        COMPARISON_PAIRS if comparison_pairs is None else comparison_pairs
+    )
     results = []
-    for baseline, condition in COMPARISON_PAIRS.items():
+    for baseline, condition in comparison_pairs.items():
         comparison = f"{baseline} vs {condition}"
         group = pair_results.loc[pair_results["Comparison"] == comparison]
         n = len(group)
@@ -526,8 +604,10 @@ def p_value_significance(p_value):
     return "ns"
 
 
-def overall_statistics(replicates, sample_order=None):
-    data = replicates[["Sample", "Fold Change (vs WT)"]].dropna().copy()
+def overall_statistics(
+    replicates, sample_order=None, metric="Fold Change (vs WT)"
+):
+    data = replicates[["Sample", metric]].dropna().copy()
     data["Sample"] = data["Sample"].astype(str)
     observed_samples = list(dict.fromkeys(data["Sample"]))
     if all(sample in SAMPLE_ORDER for sample in observed_samples):
@@ -535,7 +615,7 @@ def overall_statistics(replicates, sample_order=None):
     else:
         statistical_order = sample_order or observed_samples
     groups = {
-        sample: data.loc[data["Sample"] == sample, "Fold Change (vs WT)"].to_numpy()
+        sample: data.loc[data["Sample"] == sample, metric].to_numpy()
         for sample in statistical_order
     }
     eligible = {sample: values for sample, values in groups.items() if len(values) >= 2}
@@ -556,7 +636,7 @@ def overall_statistics(replicates, sample_order=None):
             ]
         )
         tukey = pairwise_tukeyhsd(
-            endog=data["Fold Change (vs WT)"],
+            endog=data[metric],
             groups=data["Sample"],
             alpha=0.05,
         )
@@ -614,10 +694,12 @@ def paired_annotations_for_pairs(
     return annotations
 
 
-def summary_table(replicates, sample_order=None):
-    data = replicates[["Sample", "Fold Change (vs WT)"]].dropna()
+def summary_table(
+    replicates, sample_order=None, metric="Fold Change (vs WT)"
+):
+    data = replicates[["Sample", metric]].dropna()
     summary = (
-        data.groupby("Sample")["Fold Change (vs WT)"]
+        data.groupby("Sample")[metric]
         .agg(mean="mean", std="std", n="count")
         .reindex(sample_order or SAMPLE_ORDER)
         .dropna(subset=["mean"])
@@ -948,21 +1030,28 @@ def main():
             ),
             (
                 "4",
-                "Run and save",
+                "Choose genes and run",
                 (
-                    "Optionally choose graph colors, then click “Run analysis”. "
-                    "First choose where to keep a permanent copy; this run gets "
-                    "its own dated folder. Another copy is also saved to the "
-                    "output folder shown in the main window. Canceling the "
-                    "folder picker cancels the run."
+                    "Click “Run analysis” to choose the reference gene, one or "
+                    "more target genes, and an optional calibrator sample. "
+                    "Without a calibrator, results use 2^-ΔCq normalized to "
+                    "the reference gene. Then choose where to keep a permanent "
+                    "copy; another copy is saved to the output folder."
                 ),
             ),
             (
                 "5",
+                "Save and review",
+                (
+                    "Each run gets its own dated folder. The saved files include "
+                    "an analysis workbook, a separate p-values workbook, and "
+                    "graphs for each selected target gene."
+                ),
+            ),
+            (
+                "6",
                 "Review your results",
                 (
-                    "The saved files include an analysis workbook, a separate "
-                    "p-values workbook, and graphs in PNG and PDF formats. "
                     "After the calculation finishes, click “View results” to "
                     "open a result file, preview a graph, or open either output "
                     "folder. Export figures for publication to PowerPoint, then "
@@ -1283,7 +1372,7 @@ def main():
             messagebox.showwarning(
                 "Some files were not added",
                 "Only QuantStudio WellResult files with the required columns and "
-                f"detected {TARGET_GENE}/{REFERENCE_GENE} results are accepted.\n\n"
+                "detected Cq results are accepted.\n\n"
                 + "\n".join(rejected_files),
                 parent=root,
             )
@@ -2296,9 +2385,10 @@ def main():
     ).pack(side="left", padx=(8, 0))
 
     instructions = (
-        f"Analysis settings: target {TARGET_GENE}, reference {REFERENCE_GENE}, "
-        f"Cq cutoff < {HIGH_CQ_CUTOFF}. Undetermined and higher Cq values are excluded. "
-        "Samples labelled 'no rt' or beginning with 'del' are excluded."
+        f"Choose the reference gene, one or more target genes, and an optional "
+        f"calibrator when you run an analysis. Cq values at or above "
+        f"{HIGH_CQ_CUTOFF} and undetermined results are excluded. Samples "
+        "labelled 'no rt' or beginning with 'del' are excluded."
     )
     ctk.CTkLabel(
         settings_card,
@@ -2585,11 +2675,16 @@ def main():
         if not latest_run:
             return
         initial_directory = Path(latest_run["permanent_directory"])
+        workbook_stem = Path(latest_run["output_paths"][0]).stem
+        publication_name = (
+            workbook_stem.replace("_qPCR_analysis", "")
+            + "_publication_figures.pptx"
+        )
         presentation_path = filedialog.asksaveasfilename(
             parent=root,
             title="Export figures for publication",
             initialdir=str(initial_directory),
-            initialfile=f"{TARGET_GENE}_publication_figures.pptx",
+            initialfile=publication_name,
             defaultextension=".pptx",
             filetypes=[("PowerPoint presentation", "*.pptx")],
         )
@@ -2708,8 +2803,233 @@ def main():
             return
         analysis_finished(run_results=output_paths, error=error)
 
+    def choose_analysis_settings():
+        try:
+            targets = available_assay_targets(selected_files)
+            sample_names = sample_names_in_files(
+                selected_files,
+                sample_group_aliases if sample_group_aliases else None,
+            )
+        except Exception as error:
+            messagebox.showerror(
+                "Could not read assay settings", str(error), parent=root
+            )
+            return None
+        if len(targets) < 2:
+            messagebox.showerror(
+                "Not enough detected genes",
+                "Each selected file must contain at least one reference gene "
+                "and one target gene with detected Cq values below the cutoff.",
+                parent=root,
+            )
+            return None
+
+        target_keys = {target.casefold(): target for target in targets}
+        preferred_reference = next(
+            (
+                target_keys[name.casefold()]
+                for name in (REFERENCE_GENE, "ACTIN")
+                if name.casefold() in target_keys
+            ),
+            targets[0],
+        )
+        reference_var = tk.StringVar(value=preferred_reference)
+        target_vars = {
+            target: tk.BooleanVar(value=target != preferred_reference)
+            for target in targets
+        }
+        no_baseline = "None (report 2^-ΔCq only)"
+        baseline_values = [no_baseline, *sample_names]
+        default_baseline = next(
+            (
+                sample
+                for sample in sample_names
+                if sample.casefold() == "wt"
+            ),
+            no_baseline,
+        )
+        baseline_var = tk.StringVar(value=default_baseline)
+        selection = {}
+
+        dialog = ctk.CTkToplevel(root)
+        dialog.title("Choose assay genes and normalization")
+        dialog.geometry("620x700")
+        dialog.minsize(540, 520)
+        dialog.configure(fg_color=app_background)
+        dialog.transient(root)
+        dialog.grab_set()
+        dialog.columnconfigure(0, weight=1)
+        dialog.rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            dialog,
+            text="Configure this analysis",
+            text_color=text_color,
+            font=("Segoe UI", 20, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="ew", padx=20, pady=(18, 4))
+        ctk.CTkLabel(
+            dialog,
+            text=(
+                "Select the reference gene and every gene of interest to analyze. "
+                "When no calibrator is selected, results are reported as 2^-ΔCq."
+            ),
+            text_color=muted_color,
+            font=("Segoe UI", 12),
+            wraplength=570,
+            justify="left",
+            anchor="w",
+        ).grid(row=1, column=0, sticky="ew", padx=20, pady=(0, 12))
+
+        choices = ctk.CTkFrame(
+            dialog,
+            corner_radius=13,
+            fg_color=card_background,
+            border_width=1,
+            border_color=border_color,
+        )
+        choices.grid(row=2, column=0, sticky="nsew", padx=20)
+        choices.columnconfigure(0, weight=1)
+        choices.rowconfigure(3, weight=1)
+        ctk.CTkLabel(
+            choices,
+            text="Reference gene",
+            text_color=text_color,
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(14, 3))
+        reference_menu = ctk.CTkOptionMenu(
+            choices,
+            variable=reference_var,
+            values=targets,
+            width=220,
+            height=38,
+            fg_color=control_background,
+            button_color=accent_color,
+            button_hover_color=accent_hover,
+            text_color=text_color,
+        )
+        reference_menu.grid(row=1, column=0, sticky="w", padx=14, pady=(0, 12))
+        ctk.CTkLabel(
+            choices,
+            text="Target genes",
+            text_color=text_color,
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        ).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 4))
+        target_list = ctk.CTkScrollableFrame(
+            choices,
+            height=180,
+            fg_color=field_background,
+            corner_radius=9,
+            scrollbar_button_color=scrollbar_color,
+            scrollbar_button_hover_color=scrollbar_hover,
+        )
+        target_list.grid(row=3, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        target_controls = {}
+        for row_number, target in enumerate(targets):
+            checkbox = ctk.CTkCheckBox(
+                target_list,
+                text=target,
+                variable=target_vars[target],
+                text_color=text_color,
+                fg_color=accent_color,
+                hover_color=accent_hover,
+                border_color=checkbox_border_color,
+                font=("Segoe UI", 12),
+            )
+            checkbox.grid(
+                row=row_number, column=0, sticky="w", padx=8, pady=5
+            )
+            target_controls[target] = checkbox
+
+        def update_reference_selection(selected_reference=None):
+            selected_reference = (
+                selected_reference or reference_var.get()
+            ).casefold()
+            for target, checkbox in target_controls.items():
+                if target.casefold() == selected_reference:
+                    target_vars[target].set(False)
+                    checkbox.configure(state="disabled")
+                else:
+                    checkbox.configure(state="normal")
+
+        reference_menu.configure(command=update_reference_selection)
+        update_reference_selection()
+
+        ctk.CTkLabel(
+            choices,
+            text="Optional baseline / calibrator",
+            text_color=text_color,
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        ).grid(row=4, column=0, sticky="w", padx=14, pady=(0, 3))
+        ctk.CTkOptionMenu(
+            choices,
+            variable=baseline_var,
+            values=baseline_values,
+            width=390,
+            height=38,
+            fg_color=control_background,
+            button_color=accent_color,
+            button_hover_color=accent_hover,
+            text_color=text_color,
+        ).grid(row=5, column=0, sticky="w", padx=14, pady=(0, 12))
+
+        buttons = ctk.CTkFrame(dialog, fg_color="transparent")
+        buttons.grid(row=3, column=0, sticky="ew", padx=20, pady=16)
+
+        def apply_settings():
+            selected_targets = [
+                target
+                for target in targets
+                if target_vars[target].get()
+                and target.casefold() != reference_var.get().casefold()
+            ]
+            if not selected_targets:
+                messagebox.showerror(
+                    "Target gene required",
+                    "Select at least one target gene other than the reference.",
+                    parent=dialog,
+                )
+                return
+            selected_baseline = baseline_var.get()
+            selection.update(
+                target_genes=selected_targets,
+                reference_gene=reference_var.get(),
+                baseline_sample=(
+                    None if selected_baseline == no_baseline else selected_baseline
+                ),
+            )
+            dialog.destroy()
+
+        ctk.CTkButton(
+            buttons,
+            text="Cancel",
+            command=dialog.destroy,
+            height=42,
+            fg_color=control_background,
+            hover_color=control_hover,
+            text_color=text_color,
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(
+            buttons,
+            text="Use these settings",
+            command=apply_settings,
+            height=42,
+            fg_color=accent_color,
+            hover_color=accent_hover,
+            text_color="#FFFFFF",
+            font=("Segoe UI", 12, "bold"),
+        ).pack(side="right")
+        root.wait_window(dialog)
+        return selection or None
+
     def run_analysis():
         if not selected_files:
+            return
+        analysis_settings = choose_analysis_settings()
+        if analysis_settings is None:
             return
         if sample_group_aliases:
             try:
@@ -2774,7 +3094,8 @@ def main():
 
         try:
             permanent_run_directory = create_unique_analysis_directory(
-                permanent_destination
+                permanent_destination,
+                analysis_settings["target_genes"],
             )
         except OSError as error:
             messagebox.showerror(
@@ -2789,6 +3110,9 @@ def main():
         aliases_for_analysis = dict(sample_group_aliases)
         colors_for_analysis = dict(custom_graph_colors)
         theme_for_analysis = graph_theme.get()
+        targets_for_analysis = analysis_settings["target_genes"]
+        reference_for_analysis = analysis_settings["reference_gene"]
+        baseline_for_analysis = analysis_settings["baseline_sample"]
         run_button.configure(state="disabled")
         results_button.configure(state="disabled")
         results_button.grid_remove()
@@ -2808,6 +3132,9 @@ def main():
                     theme_for_analysis,
                     colors_for_analysis,
                     sample_aliases=aliases_for_analysis or None,
+                    target_genes=targets_for_analysis,
+                    reference_gene=reference_for_analysis,
+                    baseline_sample=baseline_for_analysis,
                 )
             except Exception as error:
                 completed_runs.put((None, error))
@@ -2854,6 +3181,28 @@ def main():
     root.mainloop()
 
 
+def filename_component(value):
+    component = re.sub(r"[^A-Za-z0-9._-]+", "_", str(value)).strip("._")
+    return component or "analysis"
+
+
+def analysis_file_prefix(target_genes):
+    return "_".join(filename_component(target) for target in target_genes)
+
+
+def analysis_figure_stems(target_gene, baseline_sample):
+    safe_target = filename_component(target_gene)
+    if target_gene == TARGET_GENE and baseline_sample == "WT":
+        return f"{safe_target}_abundance_vs_WT", f"{safe_target}_paired_comparisons"
+    if baseline_sample is None:
+        return f"{safe_target}_abundance", ""
+    safe_baseline = filename_component(baseline_sample)
+    return (
+        f"{safe_target}_abundance_vs_{safe_baseline}",
+        f"{safe_target}_paired_comparisons_vs_{safe_baseline}",
+    )
+
+
 def analyze_files(
     input_files,
     output_dir,
@@ -2861,11 +3210,12 @@ def analyze_files(
     graph_theme=DEFAULT_GRAPH_THEME,
     custom_graph_colors=None,
     sample_aliases=None,
-):
+    target_genes=None,
+    reference_gene=REFERENCE_GENE,
+    baseline_sample=_AUTO_BASELINE,
+) -> tuple[Path, Path]:
     output_dir = Path(output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
-    output_workbook = output_dir / f"{TARGET_GENE}_qPCR_analysis.xlsx"
-    p_values_workbook = output_dir / f"{TARGET_GENE}_qPCR_p_values.xlsx"
     if graph_theme not in GRAPH_THEMES:
         raise ValueError(
             f"Unknown graph theme {graph_theme!r}. Choose from: "
@@ -2878,9 +3228,7 @@ def analyze_files(
         if not matplotlib.colors.is_color_like(color)
     ]
     if invalid_colors:
-        raise ValueError(
-            "Invalid graph color(s): " + ", ".join(invalid_colors)
-        )
+        raise ValueError("Invalid graph color(s): " + ", ".join(invalid_colors))
     input_files = [Path(path) for path in input_files]
     if not input_files:
         raise ValueError("Select at least one QuantStudio result file.")
@@ -2896,15 +3244,66 @@ def analyze_files(
             + ". Select CSV, XLSX, or XLSM files."
         )
 
+    if target_genes is None:
+        target_genes = [TARGET_GENE]
+    target_genes = list(dict.fromkeys(target_genes))
+    if not target_genes:
+        raise ValueError("Select at least one target gene to analyze.")
+    if reference_gene.casefold() in {target.casefold() for target in target_genes}:
+        raise ValueError("The reference gene cannot also be a target gene.")
+    shared_targets = {target.casefold() for target in available_assay_targets(input_files)}
+    missing_genes = [
+        gene
+        for gene in [*target_genes, reference_gene]
+        if gene.casefold() not in shared_targets
+    ]
+    if missing_genes:
+        raise ValueError(
+            "The selected file(s) do not have detected results for every "
+            "selected target and the reference gene: "
+            + ", ".join(missing_genes)
+            + "."
+        )
+
     if sample_aliases is None:
         sample_aliases = sample_aliases_in_files(input_files)
+    observed_samples = sample_names_in_files(input_files, sample_aliases)
+    if baseline_sample is _AUTO_BASELINE:
+        baseline_sample = next(
+            (sample for sample in observed_samples if sample.casefold() == "wt"),
+            None,
+        )
+    elif baseline_sample is not None and sample_aliases:
+        baseline_sample = sample_aliases.get(baseline_sample, baseline_sample)
+
+    if baseline_sample is None:
+        comparison_pairs = {}
+    elif baseline_sample.casefold() == "wt":
+        comparison_pairs = COMPARISON_PAIRS
+    else:
+        comparison_pairs = {
+            baseline_sample: sample
+            for sample in observed_samples
+            if sample.casefold() != baseline_sample.casefold()
+        }
+
+    output_prefix = analysis_file_prefix(target_genes)
+    output_workbook = output_dir / f"{output_prefix}_qPCR_analysis.xlsx"
+    p_values_workbook = output_dir / f"{output_prefix}_qPCR_p_values.xlsx"
+
     technical_tables = []
     replicate_tables = []
     pair_rows = []
     qc_rows = []
     for replicate_number, path in enumerate(input_files, start=1):
         technical, replicate, pairs, qc = analyze_file(
-            path, replicate_number, sample_aliases
+            path,
+            replicate_number,
+            sample_aliases,
+            target_genes,
+            reference_gene,
+            baseline_sample,
+            comparison_pairs,
         )
         technical_tables.append(technical)
         replicate_tables.append(replicate)
@@ -2916,6 +3315,7 @@ def analyze_files(
     pair_results = pd.DataFrame(
         pair_rows,
         columns=[
+            "Target",
             "Comparison",
             "Baseline",
             "Condition",
@@ -2947,55 +3347,130 @@ def analyze_files(
         display_names, graph_theme, display_custom_colors
     )
 
-    paired_results = paired_tests(pair_results)
-    anova_results, tukey_results = overall_statistics(replicates, sample_order)
-    summary = summary_table(replicates, sample_order)
-    paired_comparison_p_values = paired_annotations_for_pairs(
-        paired_results, COMPARISON_PAIRS, sample_name_map
+    metric = (
+        "Fold Change (vs baseline)"
+        if baseline_sample is not None
+        else "2^-dCT"
     )
-    paired_p_values = paired_results.set_index("Comparison")["p"].to_dict()
-    condition_p_values = {
-        sample_name_map.get(condition, condition): paired_p_values[
-            f"{baseline} vs {condition}"
-        ]
-        for baseline, condition in COMPARISON_PAIRS.items()
-    }
-    sample_data = replicates[["Sample", "Biological Replicate", "File", "Fold Change (vs WT)"]]
-    sample_data = sample_data.rename(columns={"Sample": "Group"})
-    sample_data["Group"] = sample_data["Group"].map(
-        lambda sample: sample_name_map.get(sample, sample)
+    metric_label = (
+        f"Fold change relative to "
+        f"{sample_name_map.get(baseline_sample, baseline_sample)}"
+        if baseline_sample is not None
+        else f"2^-ΔCq (normalized to {reference_gene})"
     )
-    plot_groups(
-        sample_data,
-        display_names,
-        "Fold Change (vs WT)",
-        f"{TARGET_GENE} mRNA abundance relative to WT",
-        output_dir / f"{TARGET_GENE}_abundance_vs_WT",
-        group_colors=group_colors,
-        comparison_p_values=paired_comparison_p_values,
-    )
+    paired_tables = []
+    anova_tables = []
+    tukey_tables = []
+    summary_tables = []
+    settings_rows = []
+    for target_gene in target_genes:
+        target_replicates = replicates.loc[
+            replicates["Target"] == target_gene
+        ].copy()
+        target_pairs = pair_results.loc[
+            pair_results["Target"] == target_gene
+        ].copy()
 
-    if not pair_results.empty:
-        pair_plot_data = pair_results[["Condition", "Biological Replicate", "File", "Fold Change"]]
-        pair_plot_data = pair_plot_data.rename(columns={"Condition": "Group"})
-        pair_plot_data["Group"] = pair_plot_data["Group"].map(
+        if baseline_sample is None:
+            target_paired_results = pd.DataFrame(
+                [
+                    {
+                        "Comparison": "No baseline selected",
+                        "Biological replicate pairs": 0,
+                        "Mean ddCT": np.nan,
+                        "t": np.nan,
+                        "p": np.nan,
+                        "Significance": "n/a",
+                        "Status": "Skipped: no calibrator selected",
+                    }
+                ]
+            )
+        else:
+            target_paired_results = paired_tests(target_pairs, comparison_pairs)
+        target_paired_results.insert(0, "Target", target_gene)
+        paired_tables.append(target_paired_results)
+
+        target_anova, target_tukey = overall_statistics(
+            target_replicates, sample_order, metric
+        )
+        target_anova.insert(0, "Target", target_gene)
+        target_tukey.insert(0, "Target", target_gene)
+        anova_tables.append(target_anova)
+        tukey_tables.append(target_tukey)
+
+        target_summary = summary_table(target_replicates, sample_order, metric)
+        target_summary.insert(0, "Target", target_gene)
+        summary_tables.append(target_summary)
+
+        abundance_stem, paired_stem = analysis_figure_stems(
+            target_gene, baseline_sample
+        )
+        paired_comparison_p_values = paired_annotations_for_pairs(
+            target_paired_results, comparison_pairs, sample_name_map
+        )
+        target_sample_data = target_replicates[
+            ["Sample", "Biological Replicate", "File", metric]
+        ].rename(columns={"Sample": "Group"})
+        target_sample_data["Group"] = target_sample_data["Group"].map(
             lambda sample: sample_name_map.get(sample, sample)
         )
-        condition_order = [
-            sample_name_map.get(condition, condition)
-            for condition in COMPARISON_PAIRS.values()
-        ]
         plot_groups(
-            pair_plot_data,
-            condition_order,
-            "Fold Change",
-            f"{TARGET_GENE} fold change relative to paired baseline",
-            output_dir / f"{TARGET_GENE}_paired_comparisons",
-            reference_line=1,
+            target_sample_data,
+            display_names,
+            metric,
+            metric_label,
+            output_dir / abundance_stem,
             group_colors=group_colors,
-            group_p_values=condition_p_values,
-            annotation_text="Paired t-tests vs matched baseline",
+            comparison_p_values=paired_comparison_p_values,
         )
+
+        has_pair_figure = bool(baseline_sample and not target_pairs.empty)
+        if has_pair_figure:
+            pair_plot_data = target_pairs[
+                ["Condition", "Biological Replicate", "File", "Fold Change"]
+            ].rename(columns={"Condition": "Group"})
+            pair_plot_data["Group"] = pair_plot_data["Group"].map(
+                lambda sample: sample_name_map.get(sample, sample)
+            )
+            condition_order = [
+                sample_name_map.get(condition, condition)
+                for condition in comparison_pairs.values()
+            ]
+            condition_p_values = {
+                sample_name_map.get(condition, condition): row.p
+                for row in target_paired_results.itertuples(index=False)
+                for baseline, condition in comparison_pairs.items()
+                if row.Comparison == f"{baseline} vs {condition}"
+            }
+            plot_groups(
+                pair_plot_data,
+                condition_order,
+                "Fold Change",
+                f"{target_gene} fold change relative to matched baseline",
+                output_dir / paired_stem,
+                reference_line=1,
+                group_colors=group_colors,
+                group_p_values=condition_p_values,
+                annotation_text="Paired t-tests vs selected baseline",
+            )
+        else:
+            paired_stem = ""
+
+        settings_rows.append(
+            {
+                "Target gene": target_gene,
+                "Reference gene": reference_gene,
+                "Baseline sample": baseline_sample or "",
+                "Expression metric": metric,
+                "Abundance figure": abundance_stem,
+                "Paired figure": paired_stem,
+            }
+        )
+
+    paired_results = pd.concat(paired_tables, ignore_index=True)
+    anova_results = pd.concat(anova_tables, ignore_index=True)
+    tukey_results = pd.concat(tukey_tables, ignore_index=True)
+    summary = pd.concat(summary_tables, ignore_index=True)
 
     for table, columns in (
         (technical_results, ("Sample",)),
@@ -3006,16 +3481,14 @@ def analyze_files(
     ):
         for column in columns:
             if column in table:
-                table[column] = table[column].map(
-                    lambda sample: sample_name_map.get(sample, sample)
-                )
+                table[column] = table[column].replace(sample_name_map)
 
     comparison_name_map = {
         f"{baseline} vs {condition}": (
             f"{sample_name_map.get(baseline, baseline)} vs "
             f"{sample_name_map.get(condition, condition)}"
         )
-        for baseline, condition in COMPARISON_PAIRS.items()
+        for baseline, condition in comparison_pairs.items()
     }
     for table in (pair_results, paired_results):
         if "Comparison" in table:
@@ -3027,7 +3500,7 @@ def analyze_files(
             f"{sample_name_map.get(baseline, baseline)} / "
             f"{sample_name_map.get(condition, condition)}"
         )
-        for baseline, condition in COMPARISON_PAIRS.items()
+        for baseline, condition in comparison_pairs.items()
     }
     qc_results["Missing comparison pairs"] = qc_results[
         "Missing comparison pairs"
@@ -3039,31 +3512,37 @@ def analyze_files(
         )
     )
 
+    legacy_wt_sheets = baseline_sample == "WT"
+    summary_sheet = "Summary vs WT" if legacy_wt_sheets else "Summary"
+    anova_sheet = "ANOVA vs WT" if legacy_wt_sheets else "ANOVA"
+    tukey_sheet = "Tukey HSD vs WT" if legacy_wt_sheets else "Tukey HSD"
     sheets = {
+        "Analysis settings": pd.DataFrame(settings_rows),
         "Technical replicates": technical_results,
         "Biological replicates": replicates,
         "Pairwise comparisons": pair_results,
         "Paired t-tests": paired_results,
-        "Summary vs WT": summary,
-        "ANOVA vs WT": anova_results,
-        "Tukey HSD vs WT": tukey_results,
+        summary_sheet: summary,
+        anova_sheet: anova_results,
+        tukey_sheet: tukey_results,
         "QC": qc_results,
     }
     output_workbook = save_analysis_workbook(output_workbook, sheets)
-    p_value_sheets = {
-        "Paired t-tests": paired_results,
-        "One-way ANOVA": anova_results,
-        "Tukey HSD": tukey_results,
-    }
     p_values_workbook = save_analysis_workbook(
-        p_values_workbook, p_value_sheets
+        p_values_workbook,
+        {
+            "Paired t-tests": paired_results,
+            "One-way ANOVA": anova_results,
+            "Tukey HSD": tukey_results,
+        },
     )
 
     for row in paired_results.itertuples(index=False):
         if row.Status != "OK":
-            print(f"{row.Comparison}: {row.Status}")
-    if anova_results.iloc[0]["Status"] != "OK":
-        print(f"Overall ANOVA: {anova_results.iloc[0]['Status']}")
+            print(f"{row.Target} / {row.Comparison}: {row.Status}")
+    for row in anova_results.itertuples(index=False):
+        if row.Status != "OK":
+            print(f"{row.Target} / overall ANOVA: {row.Status}")
     print(f"Analyzed {len(input_files)} biological replicate file(s).")
     print(f"Saved results to {output_workbook}")
     print(f"Saved p-values to {p_values_workbook}")
@@ -3071,11 +3550,12 @@ def analyze_files(
     return output_workbook, p_values_workbook
 
 
-def create_unique_analysis_directory(destination):
+def create_unique_analysis_directory(destination, target_genes=None):
     destination = Path(destination).expanduser()
     destination.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    folder_name = f"{TARGET_GENE}_qPCR_analysis_{timestamp}"
+    target_prefix = analysis_file_prefix(target_genes or [TARGET_GENE])
+    folder_name = f"{target_prefix}_qPCR_analysis_{timestamp}"
     suffix = 1
     while True:
         run_name = (
@@ -3093,12 +3573,24 @@ def create_unique_analysis_directory(destination):
 def analysis_output_files(output_workbook, p_values_workbook):
     output_workbook = Path(output_workbook)
     p_values_workbook = Path(p_values_workbook)
-    comparisons = pd.read_excel(
-        output_workbook, sheet_name="Pairwise comparisons"
-    )
-    graph_stems = [f"{TARGET_GENE}_abundance_vs_WT"]
-    if not comparisons.empty:
-        graph_stems.append(f"{TARGET_GENE}_paired_comparisons")
+    try:
+        settings = pd.read_excel(output_workbook, sheet_name="Analysis settings")
+    except ValueError:
+        comparisons = pd.read_excel(
+            output_workbook, sheet_name="Pairwise comparisons"
+        )
+        graph_stems = [f"{TARGET_GENE}_abundance_vs_WT"]
+        if not comparisons.empty:
+            graph_stems.append(f"{TARGET_GENE}_paired_comparisons")
+    else:
+        graph_stems = []
+        for _, row in settings.iterrows():
+            abundance_figure = row["Abundance figure"]
+            paired_figure = row["Paired figure"]
+            if pd.notna(abundance_figure) and abundance_figure:
+                graph_stems.append(abundance_figure)
+            if pd.notna(paired_figure) and paired_figure:
+                graph_stems.append(paired_figure)
 
     return [
         output_workbook,
@@ -3113,11 +3605,18 @@ def analysis_output_files(output_workbook, p_values_workbook):
 
 def existing_analysis_outputs(output_directory):
     output_directory = Path(output_directory).expanduser()
-    output_paths = (
-        output_directory / f"{TARGET_GENE}_qPCR_analysis.xlsx",
-        output_directory / f"{TARGET_GENE}_qPCR_p_values.xlsx",
+    analysis_workbooks = sorted(
+        output_directory.glob("*_qPCR_analysis.xlsx"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
     )
-    return output_paths if all(path.is_file() for path in output_paths) else None
+    for workbook in analysis_workbooks:
+        p_values_workbook = workbook.with_name(
+            workbook.name.replace("_qPCR_analysis.xlsx", "_qPCR_p_values.xlsx")
+        )
+        if p_values_workbook.is_file():
+            return workbook, p_values_workbook
+    return None
 
 
 def export_publication_presentation(
@@ -3137,32 +3636,90 @@ def export_publication_presentation(
             + ", ".join(str(path) for path in missing_files)
         )
 
-    figure_descriptions = {
-        f"{TARGET_GENE}_abundance_vs_WT": (
-            f"{TARGET_GENE} mRNA abundance relative to WT",
-            (
+    try:
+        settings = pd.read_excel(
+            output_workbook, sheet_name="Analysis settings"
+        )
+    except ValueError:
+        settings = pd.DataFrame(
+            [
+                {
+                    "Target gene": TARGET_GENE,
+                    "Reference gene": REFERENCE_GENE,
+                    "Baseline sample": "WT",
+                    "Abundance figure": f"{TARGET_GENE}_abundance_vs_WT",
+                    "Paired figure": f"{TARGET_GENE}_paired_comparisons",
+                }
+            ]
+        )
+    figure_descriptions = {}
+    for _, row in settings.iterrows():
+        target_gene = row["Target gene"]
+        reference_gene = row["Reference gene"]
+        baseline_sample = row["Baseline sample"]
+        if pd.isna(baseline_sample):
+            baseline_sample = ""
+        if target_gene == TARGET_GENE and baseline_sample == "WT":
+            abundance_title = f"{target_gene} mRNA abundance relative to WT"
+            abundance_description = (
                 "Relative abundance was calculated as 2^-ΔΔCq using WT as the "
                 "reference. Bars show mean ± SD; points represent individual "
                 "biological-replicate files. Significance annotations, when "
                 "present, are from paired t-tests on ΔCq values."
-            ),
-        ),
-        f"{TARGET_GENE}_paired_comparisons": (
-            f"{TARGET_GENE} fold change relative to matched baseline",
-            (
-                "Fold change is shown for each deletion condition relative to "
-                "its matched baseline within each biological-replicate file. "
-                "Bars show mean ± SD; points represent individual "
-                "biological-replicate files. Significance annotations, when "
-                "present, are from paired t-tests on ΔCq values."
-            ),
-        ),
-    }
+            )
+        elif baseline_sample:
+            abundance_title = (
+                f"{target_gene} mRNA abundance relative to {baseline_sample}"
+            )
+            abundance_description = (
+                f"Relative abundance was calculated as 2^-ΔΔCq using "
+                f"{baseline_sample} as the calibrator and {reference_gene} "
+                "for normalization. Bars show mean ± SD; points represent "
+                "individual biological-replicate files. Significance "
+                "annotations, when present, are from paired t-tests on ΔCq."
+            )
+        else:
+            abundance_title = (
+                f"{target_gene} relative expression normalized to {reference_gene}"
+            )
+            abundance_description = (
+                f"Expression is shown as 2^-ΔCq normalized to {reference_gene}; "
+                "no sample calibrator was selected. Bars show mean ± SD; "
+                "points represent individual biological-replicate files."
+            )
+        figure_descriptions[row["Abundance figure"]] = (
+            abundance_title,
+            abundance_description,
+        )
+        paired_figure = row["Paired figure"]
+        if isinstance(paired_figure, str) and paired_figure:
+            if target_gene == TARGET_GENE and baseline_sample == "WT":
+                figure_descriptions[paired_figure] = (
+                    f"{target_gene} fold change relative to matched baseline",
+                    (
+                        "Fold change is shown for each deletion condition relative "
+                        "to its matched baseline within each biological-replicate "
+                        "file. Bars show mean ± SD; points represent individual "
+                        "biological-replicate files. Significance annotations, "
+                        "when present, are from paired t-tests on ΔCq values."
+                    ),
+                )
+            else:
+                figure_descriptions[paired_figure] = (
+                    f"{target_gene} fold change relative to {baseline_sample}",
+                    (
+                        f"Fold change was calculated relative to {baseline_sample} "
+                        f"within each biological-replicate file, using {reference_gene} "
+                        "for normalization. Bars show mean ± SD; points represent "
+                        "individual biological-replicate files."
+                    ),
+                )
 
     presentation = Presentation()
     presentation.slide_width = Inches(13.333)
     presentation.slide_height = Inches(7.5)
-    presentation.core_properties.title = f"{TARGET_GENE} qPCR publication figures"
+    target_names = ", ".join(settings["Target gene"].astype(str))
+    presentation.core_properties.title = f"{target_names} qPCR publication figures"
     presentation.core_properties.subject = (
         "Publication figures generated by QuantStudio qPCR Analysis"
     )

@@ -12,6 +12,7 @@ from qpcr_analysis import (
     COMPARISON_PAIRS,
     analyze_files,
     analysis_output_files,
+    available_assay_targets,
     available_sample_names_for_merge,
     build_sample_group_aliases,
     copy_analysis_outputs,
@@ -567,7 +568,7 @@ class SampleNameTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "missing required QuantStudio columns"):
                 read_assay_file(workbook)
 
-    def test_workbook_with_unconfigured_targets_is_rejected(self):
+    def test_workbook_with_other_target_names_is_available_for_gene_selection(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             workbook = Path(temp_dir) / "other_assay.xlsx"
             pd.DataFrame(
@@ -578,8 +579,108 @@ class SampleNameTests(unittest.TestCase):
                 }
             ).to_excel(workbook, index=False)
 
-            with self.assertRaisesRegex(ValueError, "not a compatible QuantStudio"):
-                read_assay_file(workbook)
+            self.assertEqual(
+                set(read_assay_file(workbook)["Target"]),
+                {"OTHER1", "OTHER2"},
+            )
+
+    def test_metadata_csv_supports_multiple_targets_without_wt(self):
+        source_file_text = (
+            "# File Name: test, exported from QuantStudio\n"
+            "# Comment: metadata may contain commas, too\n"
+            '"Sample","Target","Cq"\n'
+            '"Control","ACTIN",15\n'
+            '"Control","ACTIN",15.2\n'
+            '"Control","CHD2",20\n'
+            '"Control","CHD2",20.2\n'
+            '"Control","CHASERR",22\n'
+            '"Control","CHASERR",22.2\n'
+            '"Treatment","ACTIN",15\n'
+            '"Treatment","ACTIN",15.2\n'
+            '"Treatment","CHD2",21\n'
+            '"Treatment","CHD2",21.2\n'
+            '"Treatment","CHASERR",23\n'
+            '"Treatment","CHASERR",23.2\n'
+        )
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_file = Path(temp_dir) / "multi_target.csv"
+            source_file.write_text(source_file_text, encoding="utf-8")
+            self.assertEqual(
+                available_assay_targets([source_file]),
+                ["ACTIN", "CHASERR", "CHD2"],
+            )
+
+            no_baseline_dir = Path(temp_dir) / "without_baseline"
+            workbook, p_values = analyze_files(
+                [source_file],
+                no_baseline_dir,
+                target_genes=["CHD2", "CHASERR"],
+                reference_gene="ACTIN",
+                baseline_sample=None,
+            )
+            replicates = pd.read_excel(
+                workbook, sheet_name="Biological replicates"
+            )
+            outputs = {
+                path.name for path in analysis_output_files(workbook, p_values)
+            }
+
+            self.assertEqual(
+                set(replicates["Target"]), {"CHD2", "CHASERR"}
+            )
+            self.assertTrue(replicates["2^-dCT"].notna().all())
+            self.assertTrue(replicates["Fold Change (vs baseline)"].isna().all())
+            self.assertIn("CHD2_abundance.png", outputs)
+            self.assertIn("CHASERR_abundance.png", outputs)
+            presentation = export_publication_presentation(
+                workbook,
+                p_values,
+                no_baseline_dir / "figures.pptx",
+            )
+            slides = Presentation(str(presentation)).slides
+            slide_text = [
+                "\n".join(
+                    shape.text
+                    for shape in slide.shapes
+                    if shape.has_text_frame
+                )
+                for slide in slides
+            ]
+            self.assertEqual(len(slide_text), 2)
+            self.assertIn("2^-ΔCq", slide_text[0])
+            self.assertIn("normalized to ACTIN", slide_text[0])
+            self.assertNotIn("relative to WT", slide_text[0])
+
+            baseline_dir = Path(temp_dir) / "with_baseline"
+            baseline_workbook, _ = analyze_files(
+                [source_file],
+                baseline_dir,
+                target_genes=["CHD2", "CHASERR"],
+                reference_gene="ACTIN",
+                baseline_sample="Control",
+            )
+            baseline_replicates = pd.read_excel(
+                baseline_workbook, sheet_name="Biological replicates"
+            )
+            treatment_fold_changes = baseline_replicates.loc[
+                baseline_replicates["Sample"] == "Treatment",
+                "Fold Change (vs baseline)",
+            ]
+            self.assertTrue(
+                all(abs(value - 0.5) < 1e-10 for value in treatment_fold_changes)
+            )
+
+    def test_explicitly_omitting_calibrator_does_not_default_to_wt(self):
+        with tempfile.TemporaryDirectory() as output_dir:
+            workbook, _ = analyze_files(
+                [EXAMPLE_FILE], output_dir, baseline_sample=None
+            )
+            replicates = pd.read_excel(
+                workbook, sheet_name="Biological replicates"
+            )
+
+        self.assertTrue(replicates["2^-dCT"].notna().all())
+        self.assertTrue(replicates["Fold Change (vs baseline)"].isna().all())
 
 
 if __name__ == "__main__":
