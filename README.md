@@ -16,14 +16,28 @@ and `Cq` columns.
 
 ### Use the program
 
-1. Install Python 3 if it is not already installed.
+1. Install **64-bit Python 3.12** if it is not already installed. Use Python
+   3.12 for this project; do not create the environment with Python 3.15.
 2. Open PowerShell in this project folder and install the program's required
-   packages once:
+   packages once. If `.venv` already exists and was created with another Python
+   version, remove it first:
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Remove-Item -Recurse -Force .venv
 ```
+
+Then create the environment and install its packages:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe --version
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -r .\requirements.txt
+```
+
+The version command should report Python 3.12.x. `requirements.txt` lists the
+packages used by the program; install them into this virtual environment as
+shown above so pip selects components compatible with its Python version.
 
 3. Start the program:
 
@@ -63,8 +77,10 @@ the program. After a successful calculation, **View results** lists that run's
 files from its permanent folder and provides shortcuts to the configured
 output folder and the permanent run folder.
 
-If `py` is not available, install Python 3 and use its full executable path
-for the setup and launch commands.
+If `py -3.12` is not available, install Python 3.12 and use its full
+executable path in place of `py -3.12` when creating the virtual environment.
+Use the `.venv\Scripts\python.exe` commands above to install packages and
+launch the program.
 
 ## More about the program
 
