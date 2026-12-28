@@ -1,15 +1,32 @@
 # QuantStudio qPCR analysis
 
-Quantitative PCR (qPCR) tracks DNA amplification over PCR cycles; the Cq (also
-called Ct) value indicates how many cycles it took for a target to be detected.
-In RT-qPCR, RNA is first converted to DNA, and these measurements are commonly
-used to compare gene expression. This program reads the `Sample`, `Target`, and
-`Cq` values from QuantStudio Design & Analysis WellResult exports. It excludes
-undetermined values and Cq values at or above the cutoff (30 by default),
-averages technical wells within each biological-replicate file, and normalizes
-each target to a selected reference gene using ΔCq. It reports relative
-expression as 2^-ΔCq, or fold change as 2^-ΔΔCq when you select a calibrator.
-These are relative measurements, not absolute copy numbers.
+Quantitative PCR (qPCR) estimates how much of a chosen gene is in a sample. In
+RT-qPCR, the lab first converts RNA into DNA so it can be measured. The
+instrument reports a Cq value: roughly, a lower Cq means the gene was detected
+sooner and generally indicates more starting DNA. In RT-qPCR, this can mean
+there was more RNA in the original sample, since the RNA was converted to DNA
+before measurement.
+
+**Why analyze the results?** Raw Cq values alone can be misleading because
+samples may start with different amounts of RNA or DNA. The program
+averages repeated wells, then compares the target gene with a reference gene
+measured in the same sample. The reference acts like an internal yardstick,
+helping make sample-to-sample comparisons fairer. The researcher chooses the
+reference gene, which should be suitable and consistent across the samples.
+This makes it easier to see whether the target gene appears more or less active
+in one experimental condition than another.
+
+**How the calculation works:** The program compares the target gene's Cq with
+the reference gene's Cq; their difference is the normalized result (ΔCq). With
+no baseline sample, it reports expression relative to the reference gene
+(2^-ΔCq). If you choose a baseline, such as a control sample, the program
+compares each sample's normalized result with the baseline and reports a fold
+change (2^-ΔΔCq). A fold change of 1 means about the same as the baseline, 2
+means about twice as much, and 0.5 means about half as much. These are relative
+comparisons, not absolute gene-copy counts. The program reads sample, gene, and
+Cq measurements from QuantStudio Design & Analysis WellResult files; it
+ignores undetermined values and values at or above the Cq cutoff (30 by
+default).
 
 ## Getting started
 
