@@ -1,11 +1,33 @@
 # QuantStudio qPCR analysis
 
+Quantitative PCR (qPCR) tracks DNA amplification over PCR cycles; the Cq (also
+called Ct) value indicates how many cycles it took for a target to be detected.
+In RT-qPCR, RNA is first converted to DNA, and these measurements are commonly
+used to compare gene expression. This program reads the `Sample`, `Target`, and
+`Cq` values from QuantStudio Design & Analysis WellResult exports. It excludes
+undetermined values and Cq values at or above the cutoff (30 by default),
+averages technical wells within each biological-replicate file, and normalizes
+each target to a selected reference gene using ΔCq. It reports relative
+expression as 2^-ΔCq, or fold change as 2^-ΔΔCq when you select a calibrator.
+These are relative measurements, not absolute copy numbers.
+
 ## Getting started
 
-This program turns QuantStudio qPCR result files into analysis spreadsheets
-and graphs. It does not collect data from the PCR instrument itself: first run
-your experiment and export the results from Thermo Fisher's QuantStudio
+The program turns exported qPCR results into analysis spreadsheets and graphs;
+it does not collect data from the PCR instrument itself. First run your
+experiment and export the results from Thermo Fisher's QuantStudio
 **Design & Analysis** software.
+
+### Sample data (testing only)
+
+The files in [`input/sample_data`](input/sample_data) are real experimental
+data provided by the project owner. They are included only for testing the
+application and must not be used for research, scientific analysis or
+conclusions, publication, or any other purpose.
+
+- [qpcr hsp150 delpub1 22.11.26 (2).csv](<input/sample_data/qpcr hsp150 delpub1 22.11.26 (2).csv>)
+- [qpcr hsp150 delpub1 7.12.26 (1).csv](<input/sample_data/qpcr hsp150 delpub1 7.12.26 (1).csv>)
+- [qpcr hsp150 delpub1 1.12.26 (1).csv](<input/sample_data/qpcr hsp150 delpub1 1.12.26 (1).csv>)
 
 If you do not have that software, visit the [official Thermo Fisher QuantStudio
 software downloads page](https://www.thermofisher.com/us/en/home/technical-resources/software-downloads.html)
