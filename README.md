@@ -10,23 +10,26 @@ before measurement.
 **Why analyze the results?** Raw Cq values alone can be misleading because
 samples may start with different amounts of RNA or DNA. The program
 averages repeated wells, then compares the target gene with a reference gene
-measured in the same sample. The reference acts like an internal yardstick,
-helping make sample-to-sample comparisons fairer. The researcher chooses the
-reference gene, which should be suitable and consistent across the samples.
-This makes it easier to see whether the target gene appears more or less active
-in one experimental condition than another.
+measured in the same sample. This reference is often a housekeeping gene: a
+gene expected to stay active at a similar level across the samples. It acts as
+an internal yardstick, helping account for differences in starting RNA or how
+much DNA was made from it. A housekeeping gene is not automatically stable in
+every experiment, so researchers should choose one known to be suitable for
+their samples and conditions.
 
 **How the calculation works:** The program compares the target gene's Cq with
 the reference gene's Cq; their difference is the normalized result (ΔCq). With
-no baseline sample, it reports expression relative to the reference gene
-(2^-ΔCq). If you choose a baseline, such as a control sample, the program
-compares each sample's normalized result with the baseline and reports a fold
-change (2^-ΔΔCq). A fold change of 1 means about the same as the baseline, 2
-means about twice as much, and 0.5 means about half as much. These are relative
-comparisons, not absolute gene-copy counts. The program reads sample, gene, and
-Cq measurements from QuantStudio Design & Analysis WellResult files; it
-ignores undetermined values and values at or above the Cq cutoff (30 by
-default).
+no calibrator, it reports expression relative to the reference gene (2^-ΔCq).
+To calculate fold change, choose a separate calibrator sample, such as a
+control: the program compares each sample's normalized result with that
+sample's, then converts that comparison to fold change (2^-ΔΔCq). The
+housekeeping gene is the within-sample yardstick; the calibrator is the
+between-sample comparison point. A fold change of 1 means about the same as
+the calibrator, 2 means about twice as much, and 0.5 means about half as much.
+These are relative comparisons, not absolute gene-copy counts. The program
+reads sample, gene, and Cq measurements from QuantStudio Design & Analysis
+WellResult files; it ignores undetermined values and values at or above the Cq
+cutoff (30 by default).
 
 ## Getting started
 
